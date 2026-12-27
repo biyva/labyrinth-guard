@@ -1,0 +1,72 @@
+{
+  "name": "labyrinth-guard",
+  "version": "0.1.0",
+  "description": "Proxy-free, resource-capped 4-level defensive honeypot maze and behavioral bot-exposure middleware for Next.js, Node, and Edge.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.js"
+    },
+    "./ui": {
+      "types": "./dist/esm/ui/index.d.ts",
+      "import": "./dist/esm/ui/index.js",
+      "require": "./dist/cjs/ui/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:esm": "tsc -p tsconfig.json",
+    "build:cjs": "tsc -p tsconfig.cjs.json && node -e \"require('fs').writeFileSync('dist/cjs/package.json', JSON.stringify({ type: 'commonjs' }, null, 2))\"",
+    "build": "rm -rf dist && npm run build:esm && npm run build:cjs",
+    "test": "node scripts/verify.mjs",
+    "verify": "npm run typecheck && npm run build && npm test"
+  },
+  "keywords": [
+    "security",
+    "honeypot",
+    "tarpit",
+    "bot-defense",
+    "nextjs",
+    "middleware",
+    "cloudflare-workers",
+    "express",
+    "privacy",
+    "typescript"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/biyva/labyrinth-guard.git"
+  },
+  "homepage": "https://github.com/biyva/labyrinth-guard#readme",
+  "bugs": {
+    "url": "https://github.com/biyva/labyrinth-guard/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "typescript": "^5.7.0"
+  }
+}
