@@ -10,6 +10,8 @@ export interface DefenseRequestContext {
   country?: string;
   edgeRay?: string;
   signal?: AbortSignal;
+  /** Optional timestamp override (ms since epoch) for deterministic testing. */
+  now?: number;
 }
 
 export interface ThreatRecord {
@@ -27,6 +29,10 @@ export interface ThreatRecord {
   firstSeenAt: string;
   lastSeenAt: string;
   reportedAt?: string;
+  /** Number of distinct behavioral/rotation epochs in which this actor triggered a probe. */
+  distinctEpochs?: number;
+  /** Most recent epoch index in which this actor triggered a probe. */
+  lastEpoch?: number;
 }
 
 export interface ThreatStats {
@@ -99,8 +105,60 @@ export interface DefenseEvaluation {
   reportResults?: ReportResult[];
 }
 
+export interface RotationConfig {
+  /** Enable rotating HMAC-SHA256 trap routes. Default: false (preserves v0.1.0 static prefix). */
+  enabled?: boolean;
+  /** Rotation epoch duration in milliseconds. Default: 6 * 60 * 60 * 1000 (6 hours). */
+  epochDurationMs?: number;
+  /** Number of previous epochs still accepted during rotation boundaries. Default: 1. */
+  graceEpochs?: number;
+  /** Leading namespace prefix for rotated routes (e.g. "/_m" -> "/_m/<hmac>/..."). Default: config.prefix or "/_m". */
+  namespacePrefix?: string;
+  /** Optional dedicated HMAC secret for route rotation. Defaults to config.salt. */
+  secret?: string;
+}
+
+export interface RotatingTrapMatch {
+  epoch: number;
+  isGraceEpoch: boolean;
+  epochPrefix: string;
+  kind: "canary" | "decoy" | "tarpit" | "probe";
+  token?: string;
+}
+
+export interface SlowBurnConfig {
+  /** Enable slow-burn multi-week behavioral memory. Default: true when slowBurn object is supplied. */
+  enabled?: boolean;
+  /** Record retention TTL in milliseconds. Default: 30 days (configurable up to 90 days). */
+  ttlMs?: number;
+  /** Number of distinct epochs/days with probes required to trigger slow-burn Level 4 quarantine. Default: 4. */
+  driftThresholdHits?: number;
+  /** Epoch bucket duration (ms) used when rotation is disabled. Default: 6 hours (or rotation.epochDurationMs). */
+  epochWindowMs?: number;
+  /** Bonus threat score added each time an actor returns in a new epoch. Default: 10. */
+  bonusScorePerEpoch?: number;
+}
+
+export interface DecoyBuildOptions {
+  /** Omit tell-tale X-Labyrinth-* headers when true. Default: false. */
+  stealth?: boolean;
+  /** Optional HMAC-SHA256 hex seed enabling polymorphic HTML templates, classes, vocabulary, and link graphs. */
+  polymorphicSeed?: string;
+}
+
+export interface PolymorphicDecoyOptions {
+  prefix: string;
+  token: string;
+  level: 2 | 3;
+  siteSecret: string;
+  epoch: number | string;
+  actorFingerprint: string;
+  saturated?: boolean;
+  stealth?: boolean;
+}
+
 export interface LabyrinthGuardConfig {
-  /** Secret salt for SHA-256 IP fingerprinting. Always set a strong env secret in production. */
+  /** Secret salt for SHA-256 IP fingerprinting (and default HMAC secret for Moving Target Defense). Always set a strong env secret in production. */
   salt: string;
   /** Prefix for invisible canary and decoy maze routes. Default: "/_m" */
   prefix?: string;
@@ -108,7 +166,7 @@ export interface LabyrinthGuardConfig {
   store?: ThreatStore;
   /** Maximum entries for default memory store and sliding window map. Default: 4000 */
   maxEntries?: number;
-  /** TTL for default memory store records in milliseconds. Default: 24h */
+  /** TTL for default memory store records in milliseconds. Default: 24h (or slowBurn.ttlMs when slowBurn is enabled). */
   ttlMs?: number;
   /** Replace default safe paths (defaults include /api/health, /api/auth/*, /api/webhooks/*, /robots.txt, /sitemap.xml, /_next/*). */
   safePaths?: string[];
@@ -145,4 +203,14 @@ export interface LabyrinthGuardConfig {
   passRawIpToLevel4Reporters?: boolean;
   /** Optional error hook for reporter failures (never blocks request handling). */
   onReporterError?: (reporterName: string, error: unknown) => void;
+  /** Rotating HMAC-derived trap routes (v0.2.0 Moving Target Defense). */
+  rotation?: RotationConfig;
+  /** Enable polymorphic decoy HTML structure seeded by HMAC(secret, epoch + actor + token). Defaults to true when rotation.enabled is true, false otherwise. */
+  polymorphic?: boolean;
+  /** Suppress tell-tale X-Labyrinth-Defense / X-Labyrinth-Tarpit response headers and quarantine codes in production. Default: false. */
+  stealth?: boolean;
+  /** Slow-burn multi-week behavioral memory (default 30d TTL, configurable up to 90d). */
+  slowBurn?: SlowBurnConfig;
+  /** Optional clock provider (ms since epoch) for deterministic time simulation in tests. */
+  now?: () => number;
 }

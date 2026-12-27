@@ -1,6 +1,6 @@
 {
   "name": "labyrinth-guard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Proxy-free, resource-capped 4-level defensive honeypot maze and behavioral bot-exposure middleware for Next.js, Node, and Edge.",
   "license": "MIT",
   "type": "module",

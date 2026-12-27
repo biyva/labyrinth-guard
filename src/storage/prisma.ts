@@ -25,6 +25,8 @@ export interface PrismaThreatActorRow {
   firstSeenAt: Date | string;
   lastSeenAt: Date | string;
   reportedAt: Date | string | null;
+  distinctEpochs?: number;
+  lastEpoch?: number | null;
 }
 
 export interface PrismaThreatActorDelegate {
@@ -52,6 +54,13 @@ export interface PrismaThreatActorDelegate {
   count(args?: { where?: Record<string, unknown> }): Promise<number>;
 }
 
+export interface PrismaThreatStoreOptions {
+  /** Optional retention TTL in milliseconds (e.g. 30-90 days for slow-burn memory). When omitted, records do not auto-expire on read. */
+  ttlMs?: number;
+  /** Optional clock provider (ms since epoch) for deterministic time simulation. */
+  now?: () => number;
+}
+
 function parseJsonArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw);
@@ -68,7 +77,7 @@ function toIso(value: Date | string): string {
 function rowToRecord(row: PrismaThreatActorRow): ThreatRecord {
   const clampLevel = (n: number): DefenseLevel =>
     (n <= 0 ? 0 : n >= 4 ? 4 : Math.floor(n)) as DefenseLevel;
-  return {
+  const record: ThreatRecord = {
     fingerprint: row.fingerprint,
     level: clampLevel(row.level),
     highestLevel: clampLevel(row.highestLevel),
@@ -84,6 +93,13 @@ function rowToRecord(row: PrismaThreatActorRow): ThreatRecord {
     lastSeenAt: toIso(row.lastSeenAt),
     reportedAt: row.reportedAt ? toIso(row.reportedAt) : undefined,
   };
+  if (typeof row.distinctEpochs === "number") {
+    record.distinctEpochs = row.distinctEpochs;
+  }
+  if (typeof row.lastEpoch === "number") {
+    record.lastEpoch = row.lastEpoch;
+  }
+  return record;
 }
 
 /**
@@ -92,14 +108,31 @@ function rowToRecord(row: PrismaThreatActorRow): ThreatRecord {
  */
 export class PrismaThreatStore implements ThreatStore {
   private readonly delegate: PrismaThreatActorDelegate;
+  private readonly ttlMs?: number;
+  private readonly nowProvider: () => number;
 
-  constructor(delegate: PrismaThreatActorDelegate) {
+  constructor(delegate: PrismaThreatActorDelegate, options: PrismaThreatStoreOptions = {}) {
     this.delegate = delegate;
+    this.ttlMs =
+      options.ttlMs !== undefined ? Math.max(1000, Math.floor(options.ttlMs)) : undefined;
+    this.nowProvider = options.now ?? (() => Date.now());
+  }
+
+  private isExpired(lastSeenIso: string): boolean {
+    if (this.ttlMs === undefined) return false;
+    const age = this.nowProvider() - new Date(lastSeenIso).getTime();
+    return age > this.ttlMs;
   }
 
   async get(fingerprint: string): Promise<ThreatRecord | null> {
     const row = await this.delegate.findUnique({ where: { fingerprint } });
-    return row ? rowToRecord(row) : null;
+    if (!row) return null;
+    const record = rowToRecord(row);
+    if (this.isExpired(record.lastSeenAt)) {
+      await this.delegate.deleteMany({ where: { fingerprint } });
+      return null;
+    }
+    return record;
   }
 
   async upsert(record: ThreatRecord): Promise<ThreatRecord> {
@@ -109,38 +142,60 @@ export class PrismaThreatStore implements ThreatStore {
     const lastSeenAt = new Date(record.lastSeenAt);
     const reportedAt = record.reportedAt ? new Date(record.reportedAt) : null;
 
+    const createPayload: Omit<PrismaThreatActorRow, "firstSeenAt" | "lastSeenAt" | "reportedAt"> & {
+      firstSeenAt: Date;
+      lastSeenAt: Date;
+      reportedAt: Date | null;
+    } = {
+      fingerprint: record.fingerprint,
+      level: record.level,
+      highestLevel: record.highestLevel,
+      score: record.score,
+      hitCount: record.hitCount,
+      quarantined: record.quarantined,
+      userAgent: record.userAgent,
+      country: record.country ?? null,
+      edgeRay: record.edgeRay ?? null,
+      pathTrailJson,
+      reasonsJson,
+      firstSeenAt,
+      lastSeenAt,
+      reportedAt,
+    };
+
+    const updatePayload: Partial<
+      Omit<PrismaThreatActorRow, "fingerprint" | "firstSeenAt" | "lastSeenAt" | "reportedAt"> & {
+        lastSeenAt: Date;
+        reportedAt: Date | null;
+      }
+    > = {
+      level: record.level,
+      highestLevel: record.highestLevel,
+      score: record.score,
+      hitCount: record.hitCount,
+      quarantined: record.quarantined,
+      userAgent: record.userAgent,
+      country: record.country ?? null,
+      edgeRay: record.edgeRay ?? null,
+      pathTrailJson,
+      reasonsJson,
+      lastSeenAt,
+      reportedAt,
+    };
+
+    if (record.distinctEpochs !== undefined) {
+      createPayload.distinctEpochs = record.distinctEpochs;
+      updatePayload.distinctEpochs = record.distinctEpochs;
+    }
+    if (record.lastEpoch !== undefined) {
+      createPayload.lastEpoch = record.lastEpoch;
+      updatePayload.lastEpoch = record.lastEpoch;
+    }
+
     const row = await this.delegate.upsert({
       where: { fingerprint: record.fingerprint },
-      create: {
-        fingerprint: record.fingerprint,
-        level: record.level,
-        highestLevel: record.highestLevel,
-        score: record.score,
-        hitCount: record.hitCount,
-        quarantined: record.quarantined,
-        userAgent: record.userAgent,
-        country: record.country ?? null,
-        edgeRay: record.edgeRay ?? null,
-        pathTrailJson,
-        reasonsJson,
-        firstSeenAt,
-        lastSeenAt,
-        reportedAt,
-      },
-      update: {
-        level: record.level,
-        highestLevel: record.highestLevel,
-        score: record.score,
-        hitCount: record.hitCount,
-        quarantined: record.quarantined,
-        userAgent: record.userAgent,
-        country: record.country ?? null,
-        edgeRay: record.edgeRay ?? null,
-        pathTrailJson,
-        reasonsJson,
-        lastSeenAt,
-        reportedAt,
-      },
+      create: createPayload,
+      update: updatePayload,
     });
     return rowToRecord(row);
   }
@@ -158,7 +213,7 @@ export class PrismaThreatStore implements ThreatStore {
       orderBy: { lastSeenAt: "desc" },
       take: options.limit,
     });
-    return rows.map(rowToRecord);
+    return rows.map(rowToRecord).filter((r) => !this.isExpired(r.lastSeenAt));
   }
 
   async release(fingerprint: string): Promise<boolean> {
@@ -172,6 +227,18 @@ export class PrismaThreatStore implements ThreatStore {
       where.level = { lte: options.maxLevel };
     }
     const res = await this.delegate.deleteMany({ where });
+    return res.count;
+  }
+
+  /**
+   * Deletes expired ThreatActor rows when ttlMs is configured (e.g. 30-90 day retention window).
+   */
+  async pruneExpired(): Promise<number> {
+    if (this.ttlMs === undefined) return 0;
+    const cutoff = new Date(this.nowProvider() - this.ttlMs);
+    const res = await this.delegate.deleteMany({
+      where: { lastSeenAt: { lt: cutoff } },
+    });
     return res.count;
   }
 

@@ -10,9 +10,20 @@ import {
   buildDeterministicDecoyResponse,
   buildLevel1Response,
   buildLevel4QuarantineResponse,
+  computePolymorphicSeed,
 } from "./decoy.js";
 import { computeFingerprint } from "./fingerprint.js";
 import { normalizePrefix } from "./helpers.js";
+import {
+  DEFAULT_EPOCH_DURATION_MS,
+  getActiveCanaryPath,
+  getActiveDisallowPaths,
+  getActiveEpochPrefix,
+  getRotationEpoch,
+  isRotatingTrapPath,
+  matchRotatingTrapPath,
+  type RotationHelperConfig,
+} from "./rotation.js";
 import { TarpitSemaphore, boundedSleep } from "./semaphore.js";
 import type {
   DefenseEvaluation,
@@ -21,11 +32,18 @@ import type {
   LabyrinthGuardConfig,
   Level4ReportEvent,
   ReportResult,
+  RotatingTrapMatch,
+  RotationConfig,
   ThreatRecord,
   ThreatReporter,
   ThreatStore,
 } from "./types.js";
-import { MemoryThreatStore } from "../storage/memory.js";
+import {
+  DEFAULT_MEMORY_TTL_MS,
+  DEFAULT_SLOW_BURN_TTL_MS,
+  MAX_SLOW_BURN_TTL_MS,
+  MemoryThreatStore,
+} from "../storage/memory.js";
 
 const MAX_TRAIL_LENGTH = 12;
 const MAX_REASONS_LENGTH = 10;
@@ -33,7 +51,17 @@ const MAX_REASONS_LENGTH = 10;
 export class LabyrinthGuard {
   public readonly prefix: string;
   public readonly store: ThreatStore;
+  public readonly stealth: boolean;
+  public readonly polymorphic: boolean;
   private readonly salt: string;
+  private readonly rotation?: RotationConfig;
+  private readonly rotationEnabled: boolean;
+  private readonly rotationSecret: string;
+  private readonly slowBurnEnabled: boolean;
+  private readonly slowBurnDriftThresholdHits: number;
+  private readonly slowBurnEpochWindowMs: number;
+  private readonly slowBurnBonusScorePerEpoch: number;
+  private readonly nowProvider: () => number;
   private readonly safePaths: string[];
   private readonly exploitPaths: string[];
   private readonly compliantCrawlers: string[];
@@ -60,11 +88,46 @@ export class LabyrinthGuard {
     this.salt = config.salt;
     this.prefix = normalizePrefix(config.prefix ?? "/_m");
     this.maxEntries = Math.max(10, config.maxEntries ?? 4000);
+    this.nowProvider = config.now ?? (() => Date.now());
+
+    this.rotation = config.rotation;
+    this.rotationEnabled = config.rotation?.enabled === true;
+    this.rotationSecret = config.rotation?.secret ?? this.salt;
+    this.polymorphic = config.polymorphic ?? this.rotationEnabled;
+    this.stealth = config.stealth === true;
+
+    this.slowBurnEnabled =
+      config.slowBurn !== undefined && config.slowBurn.enabled !== false;
+    const resolvedSlowBurnTtl = Math.min(
+      MAX_SLOW_BURN_TTL_MS,
+      Math.max(1000, Math.floor(config.slowBurn?.ttlMs ?? DEFAULT_SLOW_BURN_TTL_MS))
+    );
+    this.slowBurnDriftThresholdHits = Math.max(
+      2,
+      Math.floor(config.slowBurn?.driftThresholdHits ?? 4)
+    );
+    this.slowBurnEpochWindowMs = Math.max(
+      1000,
+      Math.floor(
+        config.slowBurn?.epochWindowMs ??
+          config.rotation?.epochDurationMs ??
+          DEFAULT_EPOCH_DURATION_MS
+      )
+    );
+    this.slowBurnBonusScorePerEpoch = Math.max(
+      0,
+      Math.floor(config.slowBurn?.bonusScorePerEpoch ?? 10)
+    );
+
+    const storeTtlMs =
+      config.ttlMs ?? (this.slowBurnEnabled ? resolvedSlowBurnTtl : DEFAULT_MEMORY_TTL_MS);
+
     this.store =
       config.store ??
       new MemoryThreatStore({
         maxEntries: this.maxEntries,
-        ttlMs: config.ttlMs ?? 24 * 60 * 60 * 1000,
+        ttlMs: storeTtlMs,
+        now: this.nowProvider,
       });
 
     const baseSafe = config.safePaths ? [...config.safePaths] : [...DEFAULT_SAFE_PATHS];
@@ -98,8 +161,35 @@ export class LabyrinthGuard {
     this.onReporterError = config.onReporterError;
   }
 
+  private getRotationHelperConfig(): RotationHelperConfig {
+    return {
+      salt: this.salt,
+      prefix: this.prefix,
+      rotation: this.rotation,
+    };
+  }
+
   public isMazePath(pathname: string): boolean {
     return pathname === this.prefix || pathname.startsWith(this.prefix + "/");
+  }
+
+  public getRotationEpoch(now = this.nowProvider()): number {
+    if (this.rotationEnabled) {
+      return getRotationEpoch(this.getRotationHelperConfig(), now);
+    }
+    return Math.floor(now / this.slowBurnEpochWindowMs);
+  }
+
+  public async getActiveCanaryPath(now = this.nowProvider()): Promise<string> {
+    return getActiveCanaryPath(this.getRotationHelperConfig(), now);
+  }
+
+  public async getActiveDisallowPaths(now = this.nowProvider()): Promise<string[]> {
+    return getActiveDisallowPaths(this.getRotationHelperConfig(), now);
+  }
+
+  public async isRotatingTrapPath(pathname: string, now = this.nowProvider()): Promise<boolean> {
+    return isRotatingTrapPath(pathname, this.getRotationHelperConfig(), now);
   }
 
   public getTarpitMetrics(): { active: number; peak: number; max: number } {
@@ -149,7 +239,8 @@ export class LabyrinthGuard {
 
   private async triggerLevel4Reporters(
     record: ThreatRecord,
-    rawIp: string
+    rawIp: string,
+    nowIso: string
   ): Promise<ReportResult[]> {
     if (this.reporters.length === 0) return [];
 
@@ -164,7 +255,7 @@ export class LabyrinthGuard {
       edgeRay: record.edgeRay,
       pathTrail: [...record.pathTrail],
       reasons: [...record.reasons],
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
     };
 
     const settled = await Promise.all(
@@ -187,7 +278,22 @@ export class LabyrinthGuard {
 
   public async evaluate(ctx: DefenseRequestContext): Promise<DefenseEvaluation> {
     const pathname = ctx.pathname || "/";
-    const inMaze = this.isMazePath(pathname);
+    const nowMs = ctx.now ?? this.nowProvider();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let rotatingMatch: RotatingTrapMatch | null = null;
+    let inMaze: boolean;
+
+    if (this.rotationEnabled) {
+      rotatingMatch = await matchRotatingTrapPath(
+        pathname,
+        this.getRotationHelperConfig(),
+        nowMs
+      );
+      inMaze = rotatingMatch !== null;
+    } else {
+      inMaze = this.isMazePath(pathname);
+    }
 
     // 1. Verified-safe paths (health, auth, webhooks, robots.txt, sitemap, static assets)
     if (!inMaze && isSafePath(pathname, this.safePaths)) {
@@ -209,7 +315,6 @@ export class LabyrinthGuard {
 
     const fingerprint = await computeFingerprint(ctx.ip, this.salt);
     const existing = await this.store.get(fingerprint);
-    const nowIso = new Date().toISOString();
 
     // 4. Already-quarantined actors get immediate lightweight Level 4 deflection
     if (existing?.quarantined) {
@@ -225,7 +330,9 @@ export class LabyrinthGuard {
         level: 4,
         fingerprint,
         record: updated,
-        response: buildLevel4QuarantineResponse(this.quarantineStatus),
+        response: buildLevel4QuarantineResponse(this.quarantineStatus, {
+          stealth: this.stealth,
+        }),
       };
     }
 
@@ -234,25 +341,41 @@ export class LabyrinthGuard {
     const newReasons: string[] = [];
 
     if (inMaze) {
-      const sub = pathname.slice(this.prefix.length);
-      if (sub === "" || sub === "/" || sub === "/c" || sub === "/canary") {
-        deltaScore += 15;
-        newReasons.push("canary-hit");
-      } else if (sub.startsWith("/d/")) {
-        deltaScore += 15;
-        newReasons.push("decoy-traversal");
-      } else if (sub.startsWith("/t/")) {
-        deltaScore += 25;
-        newReasons.push("tarpit-traversal");
+      if (rotatingMatch) {
+        if (rotatingMatch.kind === "canary") {
+          deltaScore += 15;
+          newReasons.push("canary-hit");
+        } else if (rotatingMatch.kind === "decoy") {
+          deltaScore += 15;
+          newReasons.push("decoy-traversal");
+        } else if (rotatingMatch.kind === "tarpit") {
+          deltaScore += 25;
+          newReasons.push("tarpit-traversal");
+        } else {
+          deltaScore += 20;
+          newReasons.push("maze-probe");
+        }
       } else {
-        deltaScore += 20;
-        newReasons.push("maze-probe");
+        const sub = pathname.slice(this.prefix.length);
+        if (sub === "" || sub === "/" || sub === "/c" || sub === "/canary") {
+          deltaScore += 15;
+          newReasons.push("canary-hit");
+        } else if (sub.startsWith("/d/")) {
+          deltaScore += 15;
+          newReasons.push("decoy-traversal");
+        } else if (sub.startsWith("/t/")) {
+          deltaScore += 25;
+          newReasons.push("tarpit-traversal");
+        } else {
+          deltaScore += 20;
+          newReasons.push("maze-probe");
+        }
       }
     } else if (isExploitProbe(pathname, this.exploitPaths)) {
       deltaScore += 20;
       newReasons.push("exploit-probe");
     } else if (pathname.toLowerCase().startsWith("/api/")) {
-      const count = this.recordApiHit(fingerprint, Date.now());
+      const count = this.recordApiHit(fingerprint, nowMs);
       if (count >= this.apiHammerThreshold) {
         deltaScore += 15;
         newReasons.push("api-hammer");
@@ -263,10 +386,34 @@ export class LabyrinthGuard {
       return { action: "allow", level: 0, fingerprint };
     }
 
+    // 6. Slow-burn cross-epoch behavioral memory
+    const currentEpoch = this.getRotationEpoch(nowMs);
+    const isNewEpoch =
+      existing !== null &&
+      existing.lastEpoch !== undefined &&
+      existing.lastEpoch !== currentEpoch;
+    const distinctEpochs = existing
+      ? isNewEpoch
+        ? (existing.distinctEpochs ?? 1) + 1
+        : (existing.distinctEpochs ?? 1)
+      : 1;
+
+    if (this.slowBurnEnabled && isNewEpoch) {
+      deltaScore += this.slowBurnBonusScorePerEpoch;
+      newReasons.push("slow_burn_persistence");
+    }
+
     const nextScore = (existing?.score ?? 0) + deltaScore;
     let nextLevel = this.scoreToLevel(nextScore);
     if (inMaze && nextLevel === 0) {
       nextLevel = 1;
+    }
+
+    if (this.slowBurnEnabled && distinctEpochs >= this.slowBurnDriftThresholdHits) {
+      nextLevel = 4;
+      if (!newReasons.includes("slow_burn_persistence")) {
+        newReasons.push("slow_burn_persistence");
+      }
     }
 
     const previouslyReported = Boolean(existing?.reportedAt);
@@ -291,6 +438,9 @@ export class LabyrinthGuard {
       firstSeenAt: existing?.firstSeenAt ?? nowIso,
       lastSeenAt: nowIso,
       reportedAt: existing?.reportedAt,
+      ...(this.slowBurnEnabled || existing?.distinctEpochs !== undefined
+        ? { distinctEpochs, lastEpoch: currentEpoch }
+        : {}),
     };
 
     // Level 4: Fast quarantine + strictly gated opt-in reporters
@@ -299,7 +449,7 @@ export class LabyrinthGuard {
       if (!previouslyReported && this.reporters.length > 0) {
         record.reportedAt = nowIso;
         await this.store.upsert(record);
-        reportResults = await this.triggerLevel4Reporters(record, ctx.ip);
+        reportResults = await this.triggerLevel4Reporters(record, ctx.ip, nowIso);
       } else {
         await this.store.upsert(record);
       }
@@ -309,12 +459,23 @@ export class LabyrinthGuard {
         level: 4,
         fingerprint,
         record,
-        response: buildLevel4QuarantineResponse(this.quarantineStatus),
+        response: buildLevel4QuarantineResponse(this.quarantineStatus, {
+          stealth: this.stealth,
+        }),
         reportResults,
       };
     }
 
     await this.store.upsert(record);
+
+    const activePrefix = this.rotationEnabled
+      ? await getActiveEpochPrefix(this.getRotationHelperConfig(), nowMs)
+      : this.prefix;
+    const token = rotatingMatch?.token ?? this.extractDecoyToken(pathname);
+
+    const polymorphicSeed = this.polymorphic
+      ? await computePolymorphicSeed(this.rotationSecret, currentEpoch, fingerprint, token)
+      : undefined;
 
     // Level 1: Quiet startle + hidden link to Level 2
     if (nextLevel === 1) {
@@ -323,20 +484,24 @@ export class LabyrinthGuard {
         level: 1,
         fingerprint,
         record,
-        response: buildLevel1Response(this.prefix, `${fingerprint}:${pathname}`),
+        response: buildLevel1Response(activePrefix, `${fingerprint}:${pathname}`, {
+          stealth: this.stealth,
+          polymorphicSeed,
+        }),
       };
     }
 
-    const token = this.extractDecoyToken(pathname);
-
-    // Level 2: Deterministic zero-DB decoy loop
+    // Level 2: Deterministic zero-DB decoy loop (classic or polymorphic)
     if (nextLevel === 2) {
       return {
         action: "deflect",
         level: 2,
         fingerprint,
         record,
-        response: buildDeterministicDecoyResponse(this.prefix, token, 2),
+        response: buildDeterministicDecoyResponse(activePrefix, token, 2, false, {
+          stealth: this.stealth,
+          polymorphicSeed,
+        }),
       };
     }
 
@@ -350,13 +515,17 @@ export class LabyrinthGuard {
         tarpitSaturated: true,
         fingerprint,
         record,
-        response: buildDeterministicDecoyResponse(this.prefix, token, 3, true),
+        response: buildDeterministicDecoyResponse(activePrefix, token, 3, true, {
+          stealth: this.stealth,
+          polymorphicSeed,
+        }),
       };
     }
 
     try {
       const span = this.tarpitMaxDelayMs - this.tarpitMinDelayMs;
-      const delayMs = this.tarpitMinDelayMs + (span > 0 ? Math.floor(Math.random() * (span + 1)) : 0);
+      const delayMs =
+        this.tarpitMinDelayMs + (span > 0 ? Math.floor(Math.random() * (span + 1)) : 0);
       await boundedSleep(delayMs, ctx.signal);
     } finally {
       this.semaphore.release();
@@ -369,7 +538,10 @@ export class LabyrinthGuard {
       tarpitSaturated: false,
       fingerprint,
       record,
-      response: buildDeterministicDecoyResponse(this.prefix, token, 3, false),
+      response: buildDeterministicDecoyResponse(activePrefix, token, 3, false, {
+        stealth: this.stealth,
+        polymorphicSeed,
+      }),
     };
   }
 }

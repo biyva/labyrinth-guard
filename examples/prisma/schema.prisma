@@ -2,20 +2,22 @@
 // Stores only salted SHA-256 fingerprints — never raw IP addresses.
 
 model ThreatActor {
-  fingerprint   String    @id
-  level         Int       @default(1)
-  highestLevel  Int       @default(1)
-  score         Int       @default(0)
-  hitCount      Int       @default(1)
-  quarantined   Boolean   @default(false)
-  userAgent     String    @default("")
-  country       String?
-  edgeRay       String?
-  pathTrailJson String    @default("[]")
-  reasonsJson   String    @default("[]")
-  firstSeenAt   DateTime  @default(now())
-  lastSeenAt    DateTime  @default(now())
-  reportedAt    DateTime?
+  fingerprint    String    @id
+  level          Int       @default(1)
+  highestLevel   Int       @default(1)
+  score          Int       @default(0)
+  hitCount       Int       @default(1)
+  distinctEpochs Int       @default(1)
+  lastEpoch      Int?
+  quarantined    Boolean   @default(false)
+  userAgent      String    @default("")
+  country        String?
+  edgeRay        String?
+  pathTrailJson  String    @default("[]")
+  reasonsJson    String    @default("[]")
+  firstSeenAt    DateTime  @default(now())
+  lastSeenAt     DateTime  @default(now())
+  reportedAt     DateTime?
 
   @@index([level, lastSeenAt])
   @@index([quarantined, lastSeenAt])

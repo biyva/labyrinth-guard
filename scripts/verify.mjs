@@ -16,6 +16,10 @@ import {
   exportThreatReportJson,
   generateRobotsTxtDisallow,
   renderCanaryHtml,
+  getActiveCanaryPath,
+  getActiveDisallowPaths,
+  isRotatingTrapPath,
+  buildPolymorphicDecoyResponse,
 } from "../dist/esm/index.js";
 
 let passed = 0;
@@ -431,6 +435,206 @@ await test("8. Fetch, Next.js, Node HTTP adapters, PrismaThreatStore, and Canary
   assert.match(renderCanaryHtml(), /aria-hidden="true"/);
   assert.equal(generateRobotsTxtDisallow("/_m"), "User-agent: *\nDisallow: /_m/\n");
   assert.ok(appendRobotsTxtDisallow("User-agent: *\nAllow: /").includes("Disallow: /_m/"));
+});
+
+
+// 9. HMAC route rotation across epochs, 1-epoch grace window, expired epoch rejection, and dynamic robots.txt sync
+await test("9. HMAC route rotation across epochs, grace window acceptance, expired epoch rejection, and dynamic robots.txt sync", async () => {
+  const epochMs = 6 * 60 * 60 * 1000; // 6h
+  let clock = 1_700_000_000_000;
+  const rotConfig = {
+    salt: "prod-secret-key-999",
+    rotation: {
+      enabled: true,
+      epochDurationMs: epochMs,
+      graceEpochs: 1,
+      namespacePrefix: "/_m",
+    },
+    now: () => clock,
+  };
+  const guard = new LabyrinthGuard(rotConfig);
+
+  const canaryE0 = await getActiveCanaryPath(rotConfig, clock);
+  const disallowE0 = await getActiveDisallowPaths(rotConfig, clock);
+  assert.ok(canaryE0.startsWith("/_m/"), "Rotating canary must stay under namespacePrefix");
+  assert.notEqual(canaryE0, "/_m/c", "Rotating canary must not use static /_m/c");
+  assert.equal(disallowE0.length, 2, "Should disallow current epoch + 1 grace epoch");
+
+  // Advance by 1 epoch (E1)
+  const t1 = clock + epochMs;
+  const canaryE1 = await getActiveCanaryPath(rotConfig, t1);
+  assert.notEqual(canaryE1, canaryE0, "Canary path must rotate across epochs");
+  assert.equal(await isRotatingTrapPath(canaryE1, rotConfig, t1), true, "Current epoch E1 must be accepted");
+  assert.equal(await isRotatingTrapPath(canaryE0, rotConfig, t1), true, "Previous epoch E0 must be accepted within 1-epoch grace window");
+
+  // Dynamic robots.txt must include both E1 and grace E0 prefixes
+  const disallowE1 = await getActiveDisallowPaths(rotConfig, t1);
+  const robotsTxt = generateRobotsTxtDisallow(disallowE1);
+  const e0Prefix = canaryE0.split("/").slice(0, 3).join("/") + "/";
+  const e1Prefix = canaryE1.split("/").slice(0, 3).join("/") + "/";
+  assert.ok(robotsTxt.includes(`Disallow: ${e1Prefix}`), "robots.txt must disallow current epoch prefix");
+  assert.ok(robotsTxt.includes(`Disallow: ${e0Prefix}`), "robots.txt must disallow grace epoch prefix");
+
+  // Grace window hit in guard.evaluate() traps bot and emits current E1 child links
+  clock = t1;
+  const graceHit = await guard.evaluate(makeCtx({ ip: "198.51.100.11", pathname: canaryE0, now: t1 }));
+  assert.equal(graceHit.action, "deflect");
+  assert.equal(graceHit.level, 1);
+  assert.ok(graceHit.response.body.includes(e1Prefix + "d/"), "Grace hit should pull bot into active E1 prefix");
+
+  // Advance another epoch (E2): E0 is now expired (2 epochs old) and must be rejected
+  const t2 = clock + epochMs;
+  clock = t2;
+  assert.equal(await isRotatingTrapPath(canaryE0, rotConfig, t2), false, "Expired epoch E0 must be rejected");
+  assert.equal(await isRotatingTrapPath(canaryE1, rotConfig, t2), true, "E1 is now grace epoch and accepted");
+  const expiredHit = await guard.evaluate(makeCtx({ ip: "198.51.100.12", pathname: canaryE0, now: t2 }));
+  assert.equal(expiredHit.action, "allow", "Expired epoch route must not deflect");
+  assert.equal(expiredHit.level, 0);
+});
+
+// 10. Polymorphic decoy divergence across epochs & actors, deterministic within (epoch, actor, token)
+await test("10. Polymorphic decoy HTML diverges across epochs & actors while staying deterministic for same (epoch, actor, token)", async () => {
+  const secret = "poly-secret-key-2026";
+  const prefix = "/_m/ab12cd34ef";
+  const token = "feedbeef1234";
+
+  const aE1_run1 = await buildPolymorphicDecoyResponse({
+    prefix,
+    token,
+    level: 2,
+    siteSecret: secret,
+    epoch: 100,
+    actorFingerprint: "actor_alpha_fp",
+  });
+  const aE1_run2 = await buildPolymorphicDecoyResponse({
+    prefix,
+    token,
+    level: 2,
+    siteSecret: secret,
+    epoch: 100,
+    actorFingerprint: "actor_alpha_fp",
+  });
+  const aE2 = await buildPolymorphicDecoyResponse({
+    prefix,
+    token,
+    level: 2,
+    siteSecret: secret,
+    epoch: 101,
+    actorFingerprint: "actor_alpha_fp",
+  });
+  const bE1 = await buildPolymorphicDecoyResponse({
+    prefix,
+    token,
+    level: 2,
+    siteSecret: secret,
+    epoch: 100,
+    actorFingerprint: "actor_beta_fp",
+  });
+
+  // Same (epoch, actor, token) -> 100% deterministic
+  assert.equal(aE1_run1.body, aE1_run2.body, "Same (epoch, actor, token) must produce identical HTML");
+
+  // Different epoch -> different HTML & randomized CSS class prefix
+  assert.notEqual(aE1_run1.body, aE2.body, "Different epochs must produce divergent polymorphic HTML");
+  const clsA1 = aE1_run1.body.match(/class="(lg[a-f0-9]{6})-page"/);
+  const clsA2 = aE2.body.match(/class="(lg[a-f0-9]{6})-page"/);
+  const clsB1 = bE1.body.match(/class="(lg[a-f0-9]{6})-page"/);
+  assert.ok(clsA1 && clsA2 && clsB1, "Polymorphic decoys must include HMAC-derived CSS class prefixes");
+  assert.notEqual(clsA1[1], clsA2[1], "CSS class prefix must rotate across epochs");
+  assert.notEqual(clsA1[1], clsB1[1], "CSS class prefix must diverge across distinct actors");
+  assert.notEqual(aE1_run1.body, bE1.body, "Different actors must see structurally different decoy pages");
+});
+
+// 11. Stealth mode suppresses X-Labyrinth-Defense on L1-L4 while preserving store state and L4 reporting
+await test("11. Stealth mode suppresses tell-tale defense headers on L1-L4 while preserving ThreatStore & L4 reporters", async () => {
+  const reported = [];
+  const guard = new LabyrinthGuard({
+    salt: "test-salt-stealth",
+    stealth: true,
+    tarpitMinDelayMs: 5,
+    tarpitMaxDelayMs: 5,
+    reporters: [
+      {
+        name: "stealth-reporter",
+        async report(ev) {
+          reported.push(ev);
+          return { reporter: "stealth-reporter", ok: true, status: 200 };
+        },
+      },
+    ],
+  });
+
+  const ip = "203.0.113.211";
+  const s1 = await guard.evaluate(makeCtx({ ip, pathname: "/_m/c" }));
+  const s2 = await guard.evaluate(makeCtx({ ip, pathname: "/_m/d/tok1" }));
+  const s3 = await guard.evaluate(makeCtx({ ip, pathname: "/_m/t/tok2" }));
+  const s4 = await guard.evaluate(makeCtx({ ip, pathname: "/_m/t/tok3" }));
+
+  for (const [idx, res] of [s1, s2, s3, s4].entries()) {
+    assert.equal(res.level, idx + 1);
+    assert.equal(res.response.headers["x-labyrinth-defense"], undefined, `L${idx + 1} must omit x-labyrinth-defense in stealth mode`);
+    assert.equal(res.response.headers["x-labyrinth-tarpit"], undefined, `L${idx + 1} must omit x-labyrinth-tarpit in stealth mode`);
+    assert.match(res.response.headers["x-robots-tag"], /noindex, nofollow/);
+  }
+
+  // L4 JSON body must not leak LABYRINTH_QUARANTINE or level number in stealth mode
+  const l4Json = JSON.parse(s4.response.body);
+  assert.equal(l4Json.code, undefined);
+  assert.equal(l4Json.level, undefined);
+
+  // Full internal ThreatStore visibility & L4 reporter still work
+  const stored = await guard.store.get(s4.fingerprint);
+  assert.ok(stored);
+  assert.equal(stored.level, 4);
+  assert.equal(stored.quarantined, true);
+  assert.equal(reported.length, 1, "Level 4 reporter must still fire in stealth mode");
+});
+
+// 12. Slow-burn multi-day persistence accumulates into Level 4 quarantine without rate bursts
+await test("12. Slow-burn multi-day persistence (1 probe/day across epochs) escalates to Level 4 quarantine", async () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  let clock = 1_700_000_000_000;
+
+  const guard = new LabyrinthGuard({
+    salt: "test-salt-slowburn",
+    tarpitMinDelayMs: 5,
+    tarpitMaxDelayMs: 5,
+    slowBurn: {
+      enabled: true,
+      ttlMs: 30 * dayMs,
+      driftThresholdHits: 4,
+      epochWindowMs: dayMs,
+    },
+    now: () => clock,
+  });
+
+  const patientIp = "198.51.100.250";
+
+  // Day 1: 1 quiet canary probe (score 15 -> L1)
+  const d1 = await guard.evaluate(makeCtx({ ip: patientIp, pathname: "/_m/c", now: clock }));
+  assert.equal(d1.level, 1);
+  assert.equal(d1.record.distinctEpochs, 1);
+
+  // Day 2: 1 quiet probe 24h later
+  clock += dayMs;
+  const d2 = await guard.evaluate(makeCtx({ ip: patientIp, pathname: "/_m/c", now: clock }));
+  assert.equal(d2.record.distinctEpochs, 2);
+  assert.ok(d2.record.reasons.includes("slow_burn_persistence"));
+
+  // Day 5: 1 quiet probe 3 days later (well past 24h default TTL, preserved by 30d slow-burn TTL)
+  clock += 3 * dayMs;
+  const d3 = await guard.evaluate(makeCtx({ ip: patientIp, pathname: "/_m/c", now: clock }));
+  assert.equal(d3.record.distinctEpochs, 3);
+  assert.equal(d3.record.quarantined, false);
+
+  // Day 9: 4th distinct day probe -> triggers Level 4 quarantine via slow_burn_persistence
+  clock += 4 * dayMs;
+  const d4 = await guard.evaluate(makeCtx({ ip: patientIp, pathname: "/_m/c", now: clock }));
+  assert.equal(d4.level, 4, "4th distinct-day probe must escalate to Level 4 quarantine");
+  assert.equal(d4.record.quarantined, true);
+  assert.equal(d4.record.distinctEpochs, 4);
+  assert.ok(d4.record.reasons.includes("slow_burn_persistence"));
+  assert.equal(d4.response.status, 403);
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.\n`);

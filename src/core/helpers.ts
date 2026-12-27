@@ -1,8 +1,10 @@
 export interface CanaryLinkOptions {
-  /** Maze prefix. Default: "/_m" */
+  /** Maze prefix (or full rotating epoch prefix). Default: "/_m" */
   prefix?: string;
-  /** Canary subpath. Default: "c" -> "/_m/c" */
+  /** Canary subpath. Default: "c" -> "/_m/c". Ignored if fullHref is provided. */
   canarySegment?: string;
+  /** Optional precomputed full canary href (e.g. from await getActiveCanaryPath(config)). */
+  fullHref?: string;
   /** Optional link text (hidden visually and from screen readers). */
   label?: string;
 }
@@ -27,10 +29,16 @@ export function normalizePrefix(prefix = "/_m"): string {
  * Invisible to humans and assistive technology; ignored by compliant bots via robots.txt.
  */
 export function createCanaryLinkProps(options: CanaryLinkOptions = {}): CanaryLinkProps {
-  const prefix = normalizePrefix(options.prefix);
-  const seg = (options.canarySegment ?? "c").replace(/^\/+|\/+$/g, "") || "c";
+  let href: string;
+  if (options.fullHref) {
+    href = options.fullHref.startsWith("/") ? options.fullHref : `/${options.fullHref}`;
+  } else {
+    const prefix = normalizePrefix(options.prefix);
+    const seg = (options.canarySegment ?? "c").replace(/^\/+|\/+$/g, "") || "c";
+    href = `${prefix}/${seg}`;
+  }
   return {
-    href: `${prefix}/${seg}`,
+    href,
     "aria-hidden": true,
     tabIndex: -1,
     rel: "nofollow noopener",
@@ -58,24 +66,37 @@ export function renderCanaryHtml(options: CanaryLinkOptions = {}): string {
   return `<a href="${props.href}" aria-hidden="true" tabindex="-1" rel="nofollow noopener" style="position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;pointer-events:none">${label}</a>`;
 }
 
-/**
- * Generates a compliant robots.txt disallow snippet so honest search crawlers never touch the maze.
- */
-export function generateRobotsTxtDisallow(prefix = "/_m"): string {
-  const norm = normalizePrefix(prefix);
-  return `User-agent: *\nDisallow: ${norm}/\n`;
+function normalizeDisallowEntry(entry: string): string {
+  const norm = normalizePrefix(entry);
+  return `${norm}/`;
 }
 
 /**
- * Appends the maze disallow rule to an existing robots.txt string if not already present.
+ * Generates a compliant robots.txt disallow snippet so honest search crawlers never touch the maze.
+ * Accepts either a static prefix string or an array of rotating disallow paths from getActiveDisallowPaths().
  */
-export function appendRobotsTxtDisallow(existingRobotsTxt: string, prefix = "/_m"): string {
-  const norm = normalizePrefix(prefix);
-  const rule = `Disallow: ${norm}/`;
-  if (existingRobotsTxt.includes(rule)) {
+export function generateRobotsTxtDisallow(prefixOrPaths: string | string[] = "/_m"): string {
+  const list = Array.isArray(prefixOrPaths) ? prefixOrPaths : [prefixOrPaths];
+  const unique = Array.from(new Set(list.map(normalizeDisallowEntry)));
+  const rules = unique.map((p) => `Disallow: ${p}`).join("\n");
+  return `User-agent: *\n${rules}\n`;
+}
+
+/**
+ * Appends one or more maze disallow rules to an existing robots.txt string if not already present.
+ */
+export function appendRobotsTxtDisallow(
+  existingRobotsTxt: string,
+  prefixOrPaths: string | string[] = "/_m"
+): string {
+  const list = Array.isArray(prefixOrPaths) ? prefixOrPaths : [prefixOrPaths];
+  const unique = Array.from(new Set(list.map(normalizeDisallowEntry)));
+  const missing = unique.filter((p) => !existingRobotsTxt.includes(`Disallow: ${p}`));
+  if (missing.length === 0) {
     return existingRobotsTxt;
   }
+  const snippet = generateRobotsTxtDisallow(missing);
   const trimmed = existingRobotsTxt.trimEnd();
-  if (!trimmed) return generateRobotsTxtDisallow(norm);
-  return `${trimmed}\n\n${generateRobotsTxtDisallow(norm)}`;
+  if (!trimmed) return snippet;
+  return `${trimmed}\n\n${snippet}`;
 }

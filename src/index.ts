@@ -24,16 +24,37 @@ export {
   buildDeterministicDecoyResponse,
   buildLevel1Response,
   buildLevel4QuarantineResponse,
+  buildPolymorphicDecoyResponse,
+  computePolymorphicSeed,
 } from "./core/decoy.js";
+export {
+  DEFAULT_EPOCH_DURATION_MS,
+  DEFAULT_GRACE_EPOCHS,
+  computeHmacHex,
+  deriveCanarySegment,
+  deriveEpochTag,
+  getActiveCanaryPath,
+  getActiveDisallowPaths,
+  getActiveEpochPrefix,
+  getRotationEpoch,
+  isRotatingTrapPath,
+  matchRotatingTrapPath,
+  type RotationHelperConfig,
+} from "./core/rotation.js";
 export { TarpitSemaphore, boundedSleep } from "./core/semaphore.js";
 export type {
+  DecoyBuildOptions,
   DefenseEvaluation,
   DefenseLevel,
   DefenseRequestContext,
   DefenseResponse,
   LabyrinthGuardConfig,
   Level4ReportEvent,
+  PolymorphicDecoyOptions,
   ReportResult,
+  RotatingTrapMatch,
+  RotationConfig,
+  SlowBurnConfig,
   ThreatListOptions,
   ThreatRecord,
   ThreatReporter,
@@ -42,11 +63,15 @@ export type {
 } from "./core/types.js";
 
 export {
+  DEFAULT_MEMORY_TTL_MS,
+  DEFAULT_SLOW_BURN_TTL_MS,
+  MAX_SLOW_BURN_TTL_MS,
   MemoryThreatStore,
   PrismaThreatStore,
   type MemoryThreatStoreOptions,
   type PrismaThreatActorDelegate,
   type PrismaThreatActorRow,
+  type PrismaThreatStoreOptions,
 } from "./storage/index.js";
 
 export {

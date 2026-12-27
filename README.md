@@ -201,15 +201,59 @@ const csv = exportThreatReportCsv(records, { minLevel: 4 });
 
 ---
 
+## Polymorphic Moving-Target Defense (v0.2.0)
+
+**Why open-source defense code stays strong (Kerckhoffs's Principle):**
+An attacker reading this public repository knows the *algorithm*, never your private runtime key. In `v0.2.0`, `labyrinth-guard` turns the maze into a **Moving Target Defense** driven by your private `salt` (or dedicated `rotation.secret`) and rotating time windows:
+
+1. **Rotating HMAC-Derived Trap Routes:** Instead of static `/_m/c`, active canary and decoy prefixes are derived from `HMAC-SHA256(siteSecret, epochIndex)` (default 6-hour epochs with a 1-epoch grace window). Without your private secret, an agent that maps your traps today cannot predict tomorrow's trap URLs. Expired epochs are rejected, and `getActiveDisallowPaths()` keeps dynamic `robots.txt` rules synchronized for current + grace epochs so honest crawlers never touch rotating traps.
+2. **Polymorphic Decoy Structure:** Decoy HTML templates (`article`, `archive`, `directory`, `catalog`), randomized semantic CSS class prefixes, synthetic vocabularies, link densities, and child link graphs are seeded from `HMAC-SHA256(siteSecret, epoch + actorFingerprint + token)`. Two different actors — or the same actor returning in a later epoch — see structurally distinct mazes while staying 100% deterministic and zero-DB within `(epoch, actor, token)`.
+3. **Stealth Header Mode (`stealth: true`):** Suppresses `X-Labyrinth-Defense`, `X-Labyrinth-Tarpit`, and quarantine error codes in production HTTP responses so a probing or learning agent receives zero confirmation of which level it triggered — while preserving `X-Robots-Tag: noindex, nofollow` and full `ThreatStore` + `<ThreatLogPanel />` + Level 4 reporter visibility.
+4. **Slow-Burn Multi-Week Behavioral Memory (`slowBurn`):** Retains salted actor fingerprints across 30–90 day windows in `MemoryThreatStore` or `PrismaThreatStore`. Even a patient attacker sending only 1–2 probes per day across separate epochs accumulates `distinctEpochs` and escalates to Level 4 quarantine (`slow_burn_persistence`) without needing a short-window rate burst.
+
+```ts
+import {
+  createLabyrinthGuard,
+  createCanaryLinkProps,
+  generateRobotsTxtDisallow,
+} from "labyrinth-guard";
+
+export const defense = createLabyrinthGuard({
+  salt: process.env.LABYRINTH_SALT!,
+  stealth: true, // omit X-Labyrinth-* headers in production
+  rotation: {
+    enabled: true,
+    epochDurationMs: 6 * 60 * 60 * 1000, // rotate every 6 hours
+    graceEpochs: 1, // accept previous epoch during boundary transitions
+    namespacePrefix: "/_m",
+  },
+  slowBurn: {
+    enabled: true,
+    ttlMs: 30 * 24 * 60 * 60 * 1000, // 30-day memory (configurable up to 90d)
+    driftThresholdHits: 4, // quarantine after probing across 4 distinct epochs
+  },
+});
+
+// Dynamic hidden canary for your layout:
+const canaryHref = await defense.getActiveCanaryPath();
+const canaryProps = createCanaryLinkProps({ fullHref: canaryHref });
+
+// Dynamic robots.txt disallow rules (current + grace window):
+const disallowPaths = await defense.getActiveDisallowPaths();
+const robotsTxt = generateRobotsTxtDisallow(disallowPaths);
+```
+
+---
+
 ## Verification & Proof Suite
 
-Run the full typecheck, dual ESM/CJS build, and 8-group automated verification suite in seconds:
+Run the full typecheck, dual ESM/CJS build, and 12-group automated verification suite in seconds:
 
 ```bash
 npm run verify
 ```
 
-This proves allowlist bypasses (including Googlebot and authenticated sessions), L1→L4 escalation, deterministic zero-DB decoy stability, LRU memory bounds under a 500-actor spike, strict L3 semaphore saturation under parallel load, Level 4-only reporting gates, and zero raw IP leakage.
+This proves allowlist bypasses (including Googlebot and authenticated sessions), L1→L4 escalation, deterministic zero-DB decoy stability, LRU memory bounds under a 500-actor spike, strict L3 semaphore saturation under parallel load, Level 4-only reporting gates, zero raw IP leakage, HMAC route rotation with grace-window & expired-epoch handling, polymorphic decoy divergence, stealth header suppression, and slow-burn multi-day persistence quarantine.
 
 ---
 

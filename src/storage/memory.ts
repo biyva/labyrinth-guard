@@ -6,11 +6,17 @@ import type {
   ThreatStore,
 } from "../core/types.js";
 
+export const DEFAULT_MEMORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const DEFAULT_SLOW_BURN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const MAX_SLOW_BURN_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+
 export interface MemoryThreatStoreOptions {
   /** Maximum actors retained in memory before LRU eviction. Default: 4000 */
   maxEntries?: number;
-  /** Time-to-live for each entry in milliseconds. Default: 24h */
+  /** Time-to-live for each entry in milliseconds. Default: 24h (supports up to 90d for slow-burn memory). */
   ttlMs?: number;
+  /** Optional clock provider (ms since epoch) for deterministic time simulation. */
+  now?: () => number;
 }
 
 interface StoredEntry {
@@ -20,16 +26,19 @@ interface StoredEntry {
 
 /**
  * Strictly bounded, zero-dependency in-memory LRU + TTL ThreatStore.
- * Guarantees constant upper memory bound even under bot-swarm traffic spikes.
+ * Guarantees constant upper memory bound even under bot-swarm traffic spikes,
+ * and supports multi-week (30-90 day) TTL windows for slow-burn persistence tracking.
  */
 export class MemoryThreatStore implements ThreatStore {
   private readonly maxEntries: number;
   private readonly ttlMs: number;
+  private readonly nowProvider: () => number;
   private readonly map = new Map<string, StoredEntry>();
 
   constructor(options: MemoryThreatStoreOptions = {}) {
     this.maxEntries = Math.max(10, Math.floor(options.maxEntries ?? 4000));
-    this.ttlMs = Math.max(1000, Math.floor(options.ttlMs ?? 24 * 60 * 60 * 1000));
+    this.ttlMs = Math.max(1000, Math.floor(options.ttlMs ?? DEFAULT_MEMORY_TTL_MS));
+    this.nowProvider = options.now ?? (() => Date.now());
   }
 
   private pruneExpired(now: number): void {
@@ -43,7 +52,7 @@ export class MemoryThreatStore implements ThreatStore {
   async get(fingerprint: string): Promise<ThreatRecord | null> {
     const entry = this.map.get(fingerprint);
     if (!entry) return null;
-    if (entry.expiresAt <= Date.now()) {
+    if (entry.expiresAt <= this.nowProvider()) {
       this.map.delete(fingerprint);
       return null;
     }
@@ -57,7 +66,7 @@ export class MemoryThreatStore implements ThreatStore {
   }
 
   async upsert(record: ThreatRecord): Promise<ThreatRecord> {
-    const now = Date.now();
+    const now = this.nowProvider();
     const copy: ThreatRecord = {
       ...record,
       pathTrail: [...record.pathTrail],
@@ -89,7 +98,7 @@ export class MemoryThreatStore implements ThreatStore {
   }
 
   async list(options: ThreatListOptions = {}): Promise<ThreatRecord[]> {
-    const now = Date.now();
+    const now = this.nowProvider();
     this.pruneExpired(now);
 
     let items = Array.from(this.map.values()).map((e) => ({
@@ -134,7 +143,7 @@ export class MemoryThreatStore implements ThreatStore {
   }
 
   async stats(): Promise<ThreatStats> {
-    this.pruneExpired(Date.now());
+    this.pruneExpired(this.nowProvider());
     const stats: ThreatStats = { total: 0, l1: 0, l2: 0, l3: 0, l4: 0, quarantined: 0 };
     for (const { record } of this.map.values()) {
       stats.total += 1;
@@ -148,7 +157,7 @@ export class MemoryThreatStore implements ThreatStore {
   }
 
   async size(): Promise<number> {
-    this.pruneExpired(Date.now());
+    this.pruneExpired(this.nowProvider());
     return this.map.size;
   }
 }
